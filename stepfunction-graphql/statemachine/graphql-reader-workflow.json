@@ -1,0 +1,143 @@
+{
+  "Comment": "Step Function workflow to read data from GraphQL API with error handling and retry logic",
+  "StartAt": "ValidateInput",
+  "States": {
+    "ValidateInput": {
+      "Type": "Pass",
+      "Comment": "Validate input parameters",
+      "Parameters": {
+        "graphqlEndpoint.$": "$.graphqlEndpoint",
+        "query.$": "$.query",
+        "variables.$": "$.variables",
+        "headers.$": "$.headers"
+      },
+      "Next": "ReadGraphQLAPI"
+    },
+    "ReadGraphQLAPI": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${GraphQLReaderLambdaArn}",
+        "Payload": {
+          "graphqlEndpoint.$": "$.graphqlEndpoint",
+          "query.$": "$.query",
+          "variables.$": "$.variables",
+          "headers.$": "$.headers"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "HandleError"
+        }
+      ],
+      "ResultPath": "$.graphqlResult",
+      "Next": "CheckGraphQLSuccess"
+    },
+    "CheckGraphQLSuccess": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.graphqlResult.Payload.success",
+          "BooleanEquals": true,
+          "Next": "ProcessData"
+        },
+        {
+          "Variable": "$.graphqlResult.Payload.success",
+          "BooleanEquals": false,
+          "Next": "HandleGraphQLError"
+        }
+      ],
+      "Default": "HandleError"
+    },
+    "ProcessData": {
+      "Type": "Pass",
+      "Comment": "Process the successfully retrieved GraphQL data",
+      "Parameters": {
+        "status": "SUCCESS",
+        "timestamp.$": "$$.State.EnteredTime",
+        "data.$": "$.graphqlResult.Payload.data",
+        "message": "GraphQL data retrieved and processed successfully"
+      },
+      "Next": "SaveToS3"
+    },
+    "SaveToS3": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putObject",
+      "Parameters": {
+        "Bucket": "${DataBucketName}",
+        "Key.$": "States.Format('graphql-data/{}.json', $$.Execution.Name)",
+        "Body.$": "States.JsonToString($.data)",
+        "ContentType": "application/json"
+      },
+      "ResultPath": "$.s3Result",
+      "Next": "NotifySuccess"
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopicArn}",
+        "Subject": "GraphQL Data Retrieved Successfully",
+        "Message.$": "States.Format('GraphQL data has been successfully retrieved and saved to S3.\\n\\nExecution: {}\\nTimestamp: {}\\nData Size: {} bytes', $$.Execution.Name, $.timestamp, States.StringLength(States.JsonToString($.data)))"
+      },
+      "ResultPath": "$.notificationResult",
+      "Next": "Success"
+    },
+    "Success": {
+      "Type": "Succeed"
+    },
+    "HandleGraphQLError": {
+      "Type": "Pass",
+      "Comment": "Handle GraphQL-specific errors",
+      "Parameters": {
+        "status": "GRAPHQL_ERROR",
+        "timestamp.$": "$$.State.EnteredTime",
+        "errors.$": "$.graphqlResult.Payload.errors",
+        "message": "GraphQL query returned errors"
+      },
+      "Next": "NotifyFailure"
+    },
+    "HandleError": {
+      "Type": "Pass",
+      "Comment": "Handle general errors",
+      "Parameters": {
+        "status": "ERROR",
+        "timestamp.$": "$$.State.EnteredTime",
+        "error.$": "$.error",
+        "message": "Failed to retrieve GraphQL data"
+      },
+      "Next": "NotifyFailure"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationTopicArn}",
+        "Subject": "GraphQL Data Retrieval Failed",
+        "Message.$": "States.Format('Failed to retrieve GraphQL data.\\n\\nExecution: {}\\nTimestamp: {}\\nStatus: {}\\nError: {}', $$.Execution.Name, $.timestamp, $.status, States.JsonToString($.error))"
+      },
+      "ResultPath": "$.notificationResult",
+      "Next": "Fail"
+    },
+    "Fail": {
+      "Type": "Fail",
+      "Error": "GraphQLRetrievalFailed",
+      "Cause": "Failed to retrieve data from GraphQL API"
+    }
+  }
+}
